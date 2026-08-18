@@ -1,0 +1,20 @@
+﻿name: demo-runbook
+initial: plan
+nodes:
+  plan:
+    prompt: Read the task and write a plan.
+    before_transfer:
+      type: checklist
+      items:
+        - Plan is written
+  execute:
+    prompt: Implement the plan.
+  done:
+    prompt: Wrap up.
+edges:
+  - from: plan
+    to: execute
+    condition: Plan ready.
+  - from: execute
+    to: done
+    condition: Implementation done.
