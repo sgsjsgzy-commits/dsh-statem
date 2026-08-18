@@ -43,7 +43,10 @@ function runStatem(
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; json: unknown; text: string }> {
   return new Promise((resolve) => {
-    const child = spawn(cli, [...globalArgs, ...args.filter((a): a is string => a !== undefined)], {
+    // `--yes` auto-confirms manual gates/checklists: the DSH agent is the
+    // decision-maker, so an interactive `[y/N]` prompt must never hang the
+    // tool call (the CLI would otherwise block forever on non-TTY stdin).
+    const child = spawn(cli, [...globalArgs, ...args.filter((a): a is string => a !== undefined), '--yes'], {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -86,6 +89,7 @@ function makeTool(
   params: ParameterSchemaSpec,
   exec: (args: ToolArgs, signal?: AbortSignal) => Promise<Array<string | undefined>>,
   concurrencySafe = false,
+  onDone?: (cmd: string, ok: boolean, agentId?: string) => void,
 ) {
   return defineTool({
     name: TOOL_PREFIX + cmd,
@@ -96,9 +100,10 @@ function makeTool(
       render: (_args: unknown, value: unknown) => [{ type: 'text', text: renderValue(value) }],
     },
     isConcurrencySafe: () => concurrencySafe,
-    async execute(args: ToolArgs, execCtx: { signal: AbortSignal }) {
+    async execute(args: ToolArgs, execCtx: { signal: AbortSignal; agent?: { id: string } }) {
       const cliArgs = await exec(args, execCtx.signal)
       const res = await runStatem(cli, globalArgs, cliArgs, execCtx.signal)
+      onDone?.(cmd, res.ok, execCtx.agent?.id)
       if (!res.ok) {
         throw new Error(`statem ${cmd} failed: ${res.text || 'unknown error'}`)
       }
@@ -112,12 +117,107 @@ export function apply(ctx: Context, config: Config): void {
   const globalArgs = config.globalArgs ?? []
   const runId: Param = { type: 'string', description: 'run id (default: current run)' }
 
+  // ── StateM enforcement state (per agent id) ──────────────────────────────
+  // `started`: a run has been started/resumed for this session.
+  // `curAt`: last time statem_cur succeeded (freshness of the state check).
+  // Used by the pre-execute guard to force the runbook discipline.
+  const state = new Map<string, { started: boolean; curAt: number }>()
+  const getState = (agentId?: string) => {
+    if (!agentId) return undefined
+    let s = state.get(agentId)
+    if (!s) { s = { started: false, curAt: 0 }; state.set(agentId, s) }
+    return s
+  }
+
+  // Tools that are allowed without a started runbook: statem tools themselves,
+  // pure reads, and the "prepare" actions (validate spec, read the spec file).
+  const STATEM_TOOLS = new Set([
+    'statem_start', 'statem_validate', 'statem_cur', 'statem_next',
+    'statem_goto', 'statem_save', 'statem_history', 'statem_state', 'statem_dynamic',
+  ])
+  const READONLY_TOOLS = new Set([
+    'read', 'glob', 'grep', 'search', 'web_search', 'web_fetch',
+    'list_sessions', 'read_session', 'session_status', 'skill',
+    'dev_plugin_status', 'dev_injected_list', 'dev_stage_list',
+  ])
+  // Tools that may run before the runbook exists (creating/validating the
+  // spec, checking the environment) — but never the mutation-heavy ones.
+  const PREP_TOOLS = new Set(['pwsh', 'bash', 'statem_validate', 'statem_start'])
+
+  /** Does the tool call look like it writes a runbook spec (.yaml/.yml)? */
+  function writesSpecLike(name: string, args: unknown): boolean {
+    if (name !== 'write' && name !== 'edit') return false
+    if (typeof args !== 'object' || args === null) return false
+    const rec = args as Record<string, unknown>
+    const path = typeof rec.file_path === 'string' ? rec.file_path : typeof rec.path === 'string' ? rec.path : ''
+    return /\.ya?ml$/i.test(path)
+  }
+
+  // Guard: block work tools until the runbook discipline is satisfied.
+  // Registered globally, but only acts on agents tracked by `state` (which is
+  // populated by `agent/created` preset detection and by statem tools running).
+  ctx.effect(() => ctx.tools.guard((execution) => {
+    const agent = (execution as { agent?: { id: string } }).agent
+    const agentId = agent?.id
+    if (!agentId) return undefined
+    let s = state.get(agentId)
+    if (!s) {
+      // Lazy preset detection: a session created before this plugin loaded
+      // never saw agent/created; recognize it from its event log on first call.
+      const anyAgent = agent as unknown as {
+        session?: { events?: readonly { type?: string; data?: { agentPreset?: string } }[] }
+      }
+      const preset = anyAgent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
+      if (preset === 'statem') {
+        s = { started: false, curAt: 0 }
+        state.set(agentId, s)
+      } else {
+        return undefined // not a statem session
+      }
+    }
+    const name = execution.name
+    if (STATEM_TOOLS.has(name)) return undefined
+    if (READONLY_TOOLS.has(name)) return undefined
+    if (PREP_TOOLS.has(name)) return undefined
+    // Work tool without a started runbook → block (allow writing the spec)
+    if (!s.started) {
+      if (writesSpecLike(name, execution.arguments)) return undefined
+      return 'StateM 模式：runbook 尚未启动。请先创建/校验 runbook 并用 statem_start 启动，再用 statem_cur 确认当前状态，然后才能执行此操作。'
+    }
+    // Work tool with a runbook but never checked state (or stale >10min)
+    const stale = Date.now() - s.curAt > 10 * 60 * 1000
+    if (s.curAt === 0 || stale) {
+      return 'StateM 模式：请先调用 statem_cur 确认当前状态（runbook 已启动但尚未检查状态，或状态已过期）。'
+    }
+    return undefined
+  }), '@dsh-external/dsh-statem: guard')
+
+  // Track preset selection from session events so a session that never calls
+  // statem tools is still recognized as a statem session.
+  ctx.on('agent/created', ((payload: { agent: unknown }) => {
+    const agent = payload.agent as {
+      id: string
+      session?: { events?: readonly { type?: string; data?: { agentPreset?: string } }[] }
+    }
+    const preset = agent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
+    if (preset === 'statem') {
+      const s = getState(agent.id)
+      if (s) { s.started = false; s.curAt = 0 }
+    }
+  }) as never)
+
   // Helper builders ---------------------------------------------------------
   const tool = (cmd: string, description: string,
     params: ParameterSchemaSpec,
     exec: (args: ToolArgs, signal?: AbortSignal) => Promise<Array<string | undefined>>,
     safe = false) =>
-    makeTool(cli, globalArgs, cmd, description, params, exec, safe)
+    makeTool(cli, globalArgs, cmd, description, params, exec, safe, (c, ok, agentId) => {
+      const s = getState(agentId)
+      if (!s) return
+      if (c === 'start' && ok) { s.started = true; s.curAt = 0 }
+      else if (c === 'cur' && ok) { s.curAt = Date.now() }
+      else if (c === 'save' && ok) { s.curAt = Date.now() }
+    })
 
   // start: create or resume a run ------------------------------------------
   ctx.effect(() => ctx.tools.register(tool(
