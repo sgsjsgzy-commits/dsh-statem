@@ -16,6 +16,7 @@
 import { spawn } from 'node:child_process'
 import type { Context } from 'cordis'
 import { defineTool, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from 'schemastery'
 
 export const name = '@dsh-external/dsh-statem'
@@ -192,17 +193,58 @@ export function apply(ctx: Context, config: Config): void {
     return undefined
   }), '@dsh-external/dsh-statem: guard')
 
+  // Pre-step enforcement: for a statem session that has not started a runbook
+  // yet, inject a corrective instruction into the step's messages so the model
+  // is reminded BEFORE it answers. (turn-stopping steer was abandoned: it
+  // triggered a DSH session-title-llm crash — `blocks.some is not a function`.)
+  ctx.on('agent/pre-step', (async (payload: { agent: unknown; messages: unknown[] }, next: () => Promise<unknown>) => {
+    const agent = payload.agent as {
+      id: string
+      session?: { events?: readonly { type?: string; data?: { agentPreset?: string } }[] }
+    }
+    const agentId = agent?.id
+    if (!agentId) return next()
+    let s = state.get(agentId)
+    if (!s) {
+      const preset = agent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
+      if (preset !== 'statem') return next()
+      s = { started: false, curAt: 0 }
+      state.set(agentId, s)
+    }
+    if (!s.started && Array.isArray(payload.messages) && payload.messages.length > 0) {
+      // Prepend a hard instruction as the first message of the step.
+      const reminder = createUserMessage({
+        content: [{ type: 'text', text: '【StateM 强制】本会话所有任务都必须通过 runbook 执行。你现在必须：① statem_validate（无手册则先创建）→ ② statem_start → ③ statem_cur，然后才能开始回答或使用任何工作工具。' }],
+        source: { kind: 'plugin', plugin: 'statem-enforcer' },
+      })
+      payload.messages.unshift(reminder as never)
+    }
+    return next()
+  }) as never)
+
   // Track preset selection from session events so a session that never calls
-  // statem tools is still recognized as a statem session.
+  // statem tools is still recognized as a statem session. Also HIDE the
+  // statem_* tools from non-statem agents via scope restriction, so other
+  // modes can never see or trigger them.
   ctx.on('agent/created', ((payload: { agent: unknown }) => {
     const agent = payload.agent as {
       id: string
+      ctx?: {
+        tools?: {
+          restrict?: (filter: { deny: string[] }) => void
+        }
+      }
       session?: { events?: readonly { type?: string; data?: { agentPreset?: string } }[] }
     }
     const preset = agent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
     if (preset === 'statem') {
       const s = getState(agent.id)
       if (s) { s.started = false; s.curAt = 0 }
+    } else if (agent.ctx?.tools?.restrict) {
+      // Non-statem agent: remove the statem tools from its visible surface.
+      try {
+        agent.ctx.tools.restrict({ deny: ['statem_start', 'statem_validate', 'statem_cur', 'statem_next', 'statem_goto', 'statem_save', 'statem_history', 'statem_state', 'statem_dynamic'] })
+      } catch { /* scope already closed or restriction failed; best effort */ }
     }
   }) as never)
 
