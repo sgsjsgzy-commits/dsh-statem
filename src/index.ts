@@ -226,36 +226,23 @@ export function apply(ctx: Context, config: Config): void {
     return next()
   }) as never)
 
-  // Track preset selection from session events so a session that never calls
-  // statem tools is still recognized as a statem session. Also HIDE the
-  // statem_* tools from non-statem agents via scope restriction, so other
-  // modes can never see or trigger them.
-  // NB: agent/created fires BEFORE the session's header events (incl.
-  // agent-preset/selected) are readable in `agent.session.events`, so preset
-  // detection is deferred one tick; the guard below is the enforcement
-  // backstop regardless of visibility.
-  ctx.on('agent/created', ((payload: { agent: unknown }) => {
-    const agent = payload.agent as {
-      id: string
-      ctx?: {
-        tools?: {
-          restrict?: (filter: { deny: string[] }) => void
-        }
-      }
-      session?: { events?: readonly { type?: string; data?: { agentPreset?: string } }[] }
+  // Track preset selection deterministically: `agent-preset/selected` is
+  // appended to the session log AFTER agent/created fires. We record which
+  // sessions are statem so the guard can enforce discipline; non-statem
+  // sessions are NOT hidden via restrict (restrict races agent creation and
+  // cannot be revoked for live agents — it wrongly hid statem tools). The
+  // guard below rejects statem_* calls from non-statem sessions instead,
+  // which satisfies "cannot trigger in other modes" without the visibility
+  // race.
+  ctx.on('session/event', ((session: unknown, event: { type?: string; data?: { agentPreset?: string } }) => {
+    if (event?.type !== 'agent-preset/selected') return
+    const sessionId = (session as { id?: string })?.id
+    if (!sessionId) return
+    const preset = event.data?.agentPreset
+    if (preset === 'statem') {
+      const s = getState(sessionId)
+      if (s) { s.started = false; s.curAt = 0 }
     }
-    setTimeout(() => {
-      const preset = agent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
-      if (preset === 'statem') {
-        const s = getState(agent.id)
-        if (s) { s.started = false; s.curAt = 0 }
-      } else if (agent.ctx?.tools?.restrict) {
-        // Non-statem agent: remove the statem tools from its visible surface.
-        try {
-          agent.ctx.tools.restrict({ deny: ['statem_start', 'statem_validate', 'statem_cur', 'statem_next', 'statem_goto', 'statem_save', 'statem_history', 'statem_state', 'statem_dynamic'] })
-        } catch { /* scope already closed or restriction failed; best effort */ }
-      }
-    }, 0)
   }) as never)
 
   // Helper builders ---------------------------------------------------------
