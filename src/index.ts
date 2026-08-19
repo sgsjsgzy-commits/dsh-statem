@@ -161,6 +161,7 @@ export function apply(ctx: Context, config: Config): void {
     const agent = (execution as { agent?: { id: string } }).agent
     const agentId = agent?.id
     if (!agentId) return undefined
+    const name = execution.name
     let s = state.get(agentId)
     if (!s) {
       // Lazy preset detection: a session created before this plugin loaded
@@ -173,21 +174,24 @@ export function apply(ctx: Context, config: Config): void {
         s = { started: false, curAt: 0 }
         state.set(agentId, s)
       } else {
+        // Not a statem session: statem tools are off-limits here.
+        if (STATEM_TOOLS.has(name)) {
+          return '此工具仅在 StateM 模式（statem preset）下可用。当前会话不是 StateM 模式。'
+        }
         return undefined // not a statem session
       }
     }
-    const name = execution.name
     if (STATEM_TOOLS.has(name)) return undefined
     if (READONLY_TOOLS.has(name)) return undefined
     if (PREP_TOOLS.has(name)) return undefined
     // Work tool without a started runbook → block (allow writing the spec)
-    if (!s.started) {
+    if (!s!.started) {
       if (writesSpecLike(name, execution.arguments)) return undefined
       return 'StateM 模式：runbook 尚未启动。请先创建/校验 runbook 并用 statem_start 启动，再用 statem_cur 确认当前状态，然后才能执行此操作。'
     }
     // Work tool with a runbook but never checked state (or stale >10min)
-    const stale = Date.now() - s.curAt > 10 * 60 * 1000
-    if (s.curAt === 0 || stale) {
+    const stale = Date.now() - s!.curAt > 10 * 60 * 1000
+    if (s!.curAt === 0 || stale) {
       return 'StateM 模式：请先调用 statem_cur 确认当前状态（runbook 已启动但尚未检查状态，或状态已过期）。'
     }
     return undefined
@@ -226,6 +230,10 @@ export function apply(ctx: Context, config: Config): void {
   // statem tools is still recognized as a statem session. Also HIDE the
   // statem_* tools from non-statem agents via scope restriction, so other
   // modes can never see or trigger them.
+  // NB: agent/created fires BEFORE the session's header events (incl.
+  // agent-preset/selected) are readable in `agent.session.events`, so preset
+  // detection is deferred one tick; the guard below is the enforcement
+  // backstop regardless of visibility.
   ctx.on('agent/created', ((payload: { agent: unknown }) => {
     const agent = payload.agent as {
       id: string
@@ -236,16 +244,18 @@ export function apply(ctx: Context, config: Config): void {
       }
       session?: { events?: readonly { type?: string; data?: { agentPreset?: string } }[] }
     }
-    const preset = agent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
-    if (preset === 'statem') {
-      const s = getState(agent.id)
-      if (s) { s.started = false; s.curAt = 0 }
-    } else if (agent.ctx?.tools?.restrict) {
-      // Non-statem agent: remove the statem tools from its visible surface.
-      try {
-        agent.ctx.tools.restrict({ deny: ['statem_start', 'statem_validate', 'statem_cur', 'statem_next', 'statem_goto', 'statem_save', 'statem_history', 'statem_state', 'statem_dynamic'] })
-      } catch { /* scope already closed or restriction failed; best effort */ }
-    }
+    setTimeout(() => {
+      const preset = agent.session?.events?.find((e) => e.type === 'agent-preset/selected')?.data?.agentPreset
+      if (preset === 'statem') {
+        const s = getState(agent.id)
+        if (s) { s.started = false; s.curAt = 0 }
+      } else if (agent.ctx?.tools?.restrict) {
+        // Non-statem agent: remove the statem tools from its visible surface.
+        try {
+          agent.ctx.tools.restrict({ deny: ['statem_start', 'statem_validate', 'statem_cur', 'statem_next', 'statem_goto', 'statem_save', 'statem_history', 'statem_state', 'statem_dynamic'] })
+        } catch { /* scope already closed or restriction failed; best effort */ }
+      }
+    }, 0)
   }) as never)
 
   // Helper builders ---------------------------------------------------------
